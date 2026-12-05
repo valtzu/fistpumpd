@@ -13,14 +13,30 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
 
 const (
-	maxBody    = 8 << 20
-	callTimout = 30 * time.Second
+	maxBody        = 8 << 20
+	callTimout     = 30 * time.Second
+	attestTimeout  = 90 * time.Second
+	proposeTimeout = 2 * time.Minute
+	joinTimeout    = time.Duration(VoteLockSeconds) * time.Second
 )
+
+func methodTimeout(method string) time.Duration {
+	switch {
+	case method == "join":
+		return joinTimeout
+	case method == "propose", method == "commit":
+		return proposeTimeout
+	case strings.HasPrefix(method, "attest_"):
+		return attestTimeout
+	}
+	return callTimout
+}
 
 type Handler interface {
 	Handle(method string, payload Obj) (Obj, error)
@@ -124,7 +140,25 @@ func (s *Server) Stop() {
 }
 
 type HTTPSTransport struct {
-	Pins func(address string) string
+	Pins    func(address string) string
+	Timeout func(method string) time.Duration
+}
+
+func (transport *HTTPSTransport) timeout(method string) time.Duration {
+	if transport.Timeout != nil {
+		return transport.Timeout(method)
+	}
+	return methodTimeout(method)
+}
+
+func callFailure(address string, timeout time.Duration, err error) *TransportError {
+	var operation *net.OpError
+	dialing := errors.As(err, &operation) && operation.Op == "dial"
+	var failure net.Error
+	if !dialing && errors.As(err, &failure) && failure.Timeout() {
+		return &TransportError{Message: fmt.Sprintf("%s: no reply within %v", address, timeout), TimedOut: true}
+	}
+	return &TransportError{Message: fmt.Sprintf("%s: %v", address, err)}
 }
 
 func (transport *HTTPSTransport) Call(address, method string, payload Obj) (Obj, error) {
@@ -145,7 +179,8 @@ func (transport *HTTPSTransport) call(address, method string, payload Obj, pin s
 			return nil
 		},
 	}
-	client := &http.Client{Timeout: callTimout, Transport: &http.Transport{TLSClientConfig: config, DisableKeepAlives: true}}
+	timeout := transport.timeout(method)
+	client := &http.Client{Timeout: timeout, Transport: &http.Transport{TLSClientConfig: config, DisableKeepAlives: true}}
 	defer client.CloseIdleConnections()
 	body, err := json.Marshal(payload)
 	if err != nil {
@@ -153,12 +188,12 @@ func (transport *HTTPSTransport) call(address, method string, payload Obj, pin s
 	}
 	response, err := client.Post("https://"+address+"/rpc/"+method, "application/json", bytes.NewReader(body))
 	if err != nil {
-		return nil, &TransportError{Message: fmt.Sprintf("%s: %v", address, err)}
+		return nil, callFailure(address, timeout, err)
 	}
 	defer response.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(response.Body, maxBody))
 	if err != nil {
-		return nil, &TransportError{Message: fmt.Sprintf("%s: %v", address, err)}
+		return nil, callFailure(address, timeout, err)
 	}
 	document, err := DecodeObj(data)
 	if err != nil {
@@ -209,7 +244,7 @@ func (c *ControlServer) Stop() {
 }
 
 func ControlCall(path, method string, payload Obj) (Obj, error) {
-	client := &http.Client{Timeout: 2 * callTimout, Transport: &http.Transport{
+	client := &http.Client{Timeout: joinTimeout, Transport: &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			return (&net.Dialer{}).DialContext(ctx, "unix", path)
 		}, DisableKeepAlives: true}}

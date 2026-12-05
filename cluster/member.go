@@ -1,9 +1,11 @@
 package cluster
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"errors"
 	"fmt"
+	"log"
 	"sort"
 	"strconv"
 	"sync"
@@ -25,7 +27,10 @@ func (r *Refused) Error() string { return r.Reason }
 
 func refuse(format string, args ...any) error { return &Refused{Reason: fmt.Sprintf(format, args...)} }
 
-type TransportError struct{ Message string }
+type TransportError struct {
+	Message  string
+	TimedOut bool
+}
 
 func (e *TransportError) Error() string { return e.Message }
 
@@ -68,6 +73,7 @@ func (cfg *Config) clock() float64 {
 type Node struct {
 	cfg          Config
 	mu           sync.Mutex
+	proposing    sync.Mutex
 	Log          *Chain
 	votes        Obj
 	challenges   map[string]float64
@@ -79,8 +85,8 @@ type Node struct {
 	beforeCommit func(Obj) error
 }
 
-func newNode(cfg Config, log *Chain) *Node {
-	node := &Node{cfg: cfg, Log: log, votes: cfg.Store.LoadVotes(), challenges: map[string]float64{},
+func newNode(cfg Config, chain *Chain) *Node {
+	node := &Node{cfg: cfg, Log: chain, votes: cfg.Store.LoadVotes(), challenges: map[string]float64{},
 		topology: cfg.Topology, policy: cfg.Policy, observer: cfg.Observer, tokens: cfg.Tokens, onChange: cfg.OnChange}
 	return node
 }
@@ -414,15 +420,37 @@ func (node *Node) lock(entry Obj) error {
 	digest := EntryHash(entry)
 	node.mu.Lock()
 	defer node.mu.Unlock()
-	if held, ok := node.votes[key].(Obj); ok && str(held, "hash") != digest {
-		issued, _ := asInt(held["time"])
-		if node.cfg.clock()-float64(issued) < VoteLockSeconds {
-			pending, _ := held["entry"].(Obj)
-			return &Refused{Reason: "already voted for another entry at this index", Pending: pending}
-		}
+	if err := node.conflictingVote(key, digest); err != nil {
+		return err
 	}
 	node.votes[key] = Obj{"hash": digest, "time": int(node.cfg.clock()), "entry": entry}
 	return node.cfg.Store.SaveVotes(node.votes)
+}
+
+func (node *Node) conflictingVote(key, digest string) error {
+	held, ok := node.votes[key].(Obj)
+	if !ok || str(held, "hash") == digest {
+		return nil
+	}
+	issued, _ := asInt(held["time"])
+	if node.cfg.clock()-float64(issued) >= VoteLockSeconds {
+		return nil
+	}
+	pending, _ := held["entry"].(Obj)
+	return &Refused{Reason: "already voted for another entry at this index", Pending: pending}
+}
+
+func (node *Node) check(proposal Obj) error {
+	if err := node.shape(proposal); err != nil {
+		return err
+	}
+	node.mu.Lock()
+	err := node.conflictingVote(strconv.Itoa(integer(proposal, "index")), EntryHash(proposal))
+	node.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	return node.validate(proposal)
 }
 
 func core(entry Obj) Obj {
@@ -477,10 +505,7 @@ func (node *Node) onPropose(payload Obj) (Obj, error) {
 		return nil, refuse("no entry")
 	}
 	proposal := core(given)
-	if err := node.shape(proposal); err != nil {
-		return nil, err
-	}
-	if err := node.validate(proposal); err != nil {
+	if err := node.check(proposal); err != nil {
 		return nil, err
 	}
 	if err := node.lock(proposal); err != nil {
@@ -581,46 +606,18 @@ func (node *Node) validateTopology(entry Obj) error {
 	return nil
 }
 
-func (node *Node) driveEntry(entry Obj) (Obj, error) {
+func (node *Node) driveEntry(entry Obj, helping bool) (Obj, error) {
 	proposal := core(entry)
-	signatures := Obj{}
-	own, err := node.signAfterCheck(proposal)
+	signatures, err := node.collectSignatures(proposal)
 	if err != nil {
 		var refused *Refused
 		if errors.As(err, &refused) && refused.Pending != nil {
-			node.finish(refused.Pending)
+			if !helping {
+				node.finish(refused.Pending)
+			}
 			return nil, errSuperseded
 		}
 		return nil, err
-	}
-	signatures[strconv.Itoa(node.Slot())] = own
-	node.mu.Lock()
-	needed := Quorum(len(node.Log.Active()))
-	node.mu.Unlock()
-	excluded := -1
-	if str(proposal, "type") == "evict" {
-		excluded = integer(proposal["body"].(Obj), "slot")
-	}
-	for _, peer := range node.peers() {
-		if len(signatures) >= needed {
-			break
-		}
-		if peer.Slot == excluded {
-			continue
-		}
-		reply, err := node.call(peer, "propose", Obj{"entry": proposal})
-		if err != nil {
-			var refused *Refused
-			if errors.As(err, &refused) && refused.Pending != nil {
-				node.finish(refused.Pending)
-				return nil, errSuperseded
-			}
-			continue
-		}
-		signatures[strconv.Itoa(peer.Slot)] = str(reply, "sig")
-	}
-	if len(signatures) < needed {
-		return nil, refuse("%d of %d signatures", len(signatures), needed)
 	}
 	signed := Obj{"index": proposal["index"], "prev": proposal["prev"], "type": proposal["type"], "body": proposal["body"], "sigs": signatures}
 	if err := node.Commit(signed); err != nil {
@@ -629,17 +626,57 @@ func (node *Node) driveEntry(entry Obj) (Obj, error) {
 	return signed, nil
 }
 
-func (node *Node) signAfterCheck(proposal Obj) (string, error) {
-	if err := node.shape(proposal); err != nil {
-		return "", err
+func (node *Node) voters() ([]Member, int) {
+	node.mu.Lock()
+	defer node.mu.Unlock()
+	var voters []Member
+	for _, member := range node.Log.Active() {
+		voters = append(voters, *member)
 	}
-	if err := node.validate(proposal); err != nil {
-		return "", err
+	return voters, node.slotLocked()
+}
+
+func (node *Node) collectSignatures(proposal Obj) (Obj, error) {
+	if err := node.check(proposal); err != nil {
+		return nil, err
 	}
-	if err := node.lock(proposal); err != nil {
-		return "", err
+	voters, own := node.voters()
+	needed := Quorum(len(voters))
+	excluded := -1
+	if str(proposal, "type") == "evict" {
+		excluded = integer(proposal["body"].(Obj), "slot")
 	}
-	return SignEntry(node.cfg.Key, proposal), nil
+	signatures := Obj{}
+	for index := range voters {
+		if len(signatures) >= needed {
+			break
+		}
+		voter := &voters[index]
+		if voter.Slot == own {
+			if err := node.lock(proposal); err != nil {
+				return nil, err
+			}
+			signatures[strconv.Itoa(own)] = SignEntry(node.cfg.Key, proposal)
+			continue
+		}
+		if voter.Slot == excluded {
+			continue
+		}
+		reply, err := node.call(voter, "propose", Obj{"entry": proposal})
+		if err != nil {
+			var refused *Refused
+			if errors.As(err, &refused) && refused.Pending != nil {
+				return nil, err
+			}
+			log.Printf("slot %d did not sign: %v", voter.Slot, err)
+			continue
+		}
+		signatures[strconv.Itoa(voter.Slot)] = str(reply, "sig")
+	}
+	if len(signatures) < needed {
+		return nil, refuse("%d of %d signatures", len(signatures), needed)
+	}
+	return signatures, nil
 }
 
 func (node *Node) finish(pending Obj) {
@@ -650,7 +687,7 @@ func (node *Node) finish(pending Obj) {
 	if index, _ := asInt(pending["index"]); index < length {
 		return
 	}
-	_, _ = node.driveEntry(pending)
+	_, _ = node.driveEntry(pending, true)
 }
 
 func (node *Node) Commit(entry Obj) error {
@@ -674,19 +711,33 @@ func (node *Node) Commit(entry Obj) error {
 	return nil
 }
 
-func (node *Node) run(kind string, body Obj) (Obj, error) {
+func (node *Node) run(kind string, body func() Obj) (Obj, error) {
+	node.proposing.Lock()
+	defer node.proposing.Unlock()
 	for round := 0; round < MaxRounds; round++ {
 		node.CatchUp()
+		current := body()
 		node.mu.Lock()
-		entry := Obj{"index": node.Log.Len(), "prev": node.Log.Head(), "type": kind, "body": body}
+		entry := Obj{"index": node.Log.Len(), "prev": node.Log.Head(), "type": kind, "body": current}
 		node.mu.Unlock()
-		signed, err := node.driveEntry(entry)
+		signed, err := node.driveEntry(entry, false)
 		if errors.Is(err, errSuperseded) {
 			continue
 		}
 		return signed, err
 	}
 	return nil, refuse("too many competing entries")
+}
+
+func (node *Node) admission(record Obj) Obj {
+	node.mu.Lock()
+	defer node.mu.Unlock()
+	for _, member := range node.Log.Active() {
+		if bytes.Equal(Marshal(member.Node), Marshal(record)) {
+			return node.Log.Entries[member.Slot]
+		}
+	}
+	return nil
 }
 
 func (node *Node) onJoin(payload Obj) (Obj, error) {
@@ -698,6 +749,9 @@ func (node *Node) onJoin(payload Obj) (Obj, error) {
 	if _, err := NodeRecord(record); err != nil {
 		return nil, refuse("%s", err.Error())
 	}
+	if entry := node.admission(record); entry != nil {
+		return Obj{"entry": entry}, nil
+	}
 	pcrs, err := node.attestJoiner(record)
 	if err != nil {
 		return nil, err
@@ -706,20 +760,22 @@ func (node *Node) onJoin(payload Obj) (Obj, error) {
 	if err != nil {
 		return nil, refuse("%s", err.Error())
 	}
-	node.mu.Lock()
-	topology := node.topology
-	var held [][]string
-	for _, member := range node.Log.Active() {
-		held = append(held, member.Roles)
+	entry, err := node.run("admit", func() Obj {
+		node.mu.Lock()
+		defer node.mu.Unlock()
+		var held [][]string
+		for _, member := range node.Log.Active() {
+			held = append(held, member.Roles)
+		}
+		return Obj{
+			"node": record, "roles": toAny(node.topology.SelectRoles(facts, held)), "facts": facts,
+			"topology": Obj{"version": node.topology.Version, "digest": node.topology.Digest}, "policy": Obj{"image": image},
+			"pcr1": pcrs["1"], "sponsor": node.slotLocked(),
+		}
+	})
+	if admitted := node.admission(record); admitted != nil {
+		return Obj{"entry": admitted}, nil
 	}
-	sponsor := node.slotLocked()
-	node.mu.Unlock()
-	body := Obj{
-		"node": record, "roles": toAny(topology.SelectRoles(facts, held)), "facts": facts,
-		"topology": Obj{"version": topology.Version, "digest": topology.Digest}, "policy": Obj{"image": image},
-		"pcr1": pcrs["1"], "sponsor": sponsor,
-	}
-	entry, err := node.run("admit", body)
 	if err != nil {
 		return nil, err
 	}
@@ -727,12 +783,12 @@ func (node *Node) onJoin(payload Obj) (Obj, error) {
 }
 
 func (node *Node) ProposeEvict(slot int, reason string) (Obj, error) {
-	return node.run("evict", Obj{"slot": slot, "reason": reason})
+	return node.run("evict", func() Obj { return Obj{"slot": slot, "reason": reason} })
 }
 
 func (node *Node) ProposeTopology() (Obj, error) {
 	topology := node.Topology()
-	return node.run("topology", Obj{"version": topology.Version, "digest": topology.Digest})
+	return node.run("topology", func() Obj { return Obj{"version": topology.Version, "digest": topology.Digest} })
 }
 
 func sortedSlots(members []*Member) []int {

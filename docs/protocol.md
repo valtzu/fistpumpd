@@ -8,7 +8,7 @@ Membership is a hash-chained log that members extend by quorum. A machine is adm
 
 An entry needs `quorum(n)` signatures from the `n` active members, where `quorum(n) = ceil((n + f + 1) / 2)` and `f = floor((n - 1) / 3)`: 1, 2, 2, 3, 4, 4, 5 for n = 1 to 7. A member records a vote lock for each index before it signs, so two different entries cannot both reach quorum. With fewer than four members `f` is zero: the cluster then tolerates crashes, not a malicious member.
 
-There is no leader election or gossip layer. The member that receives a join request sponsors it: it proposes the next entry and collects signatures. If two sponsors race for one index, the members that already voted answer the second with the pending entry, and the second sponsor finishes it before proposing its own.
+There is no leader election or gossip layer. The member that receives a join request sponsors it: it proposes the next entry and collects signatures. A sponsor works on one entry at a time and asks the voters in slot order, signing itself when its own slot comes up, until it has a quorum. Two sponsors that race for one index therefore meet at the same first voter, instead of each holding a part of the votes. A member that already voted answers the second sponsor with the pending entry. The second sponsor tries once to finish that entry (it does not go on to finish further ones) and then builds its own entry again, with a fresh role selection, at most five times.
 
 ## Trusted inputs
 
@@ -49,8 +49,8 @@ The index of an `admit` entry is the node's **slot**. Slots are never reused. Ea
 ## Admission
 
 1. A new node (the candidate) asks a member to sponsor it, sending its node record and its facts.
-2. The sponsor attests the candidate, runs the role selection, and proposes an `admit` entry for the next index.
-3. Each voter validates the proposal itself: the index and `prev` fit, the node is new, the voter's topology is the one in the proposal, the voter's own role selection gives the same roles, and a fresh attestation of the candidate passes the policy. Then it records a vote lock and signs.
+2. The sponsor attests the candidate, runs the role selection, and proposes an `admit` entry for the next index. If the log already holds an active member with exactly this node record, the sponsor answers with that admission instead: the candidate did not get the first answer.
+3. Each voter validates the proposal itself: the index and `prev` fit, the node is new, the voter's topology is the one in the proposal, the voter's own role selection gives the same roles, and a fresh attestation of the candidate passes the policy. Then it records a vote lock and signs. A voter that holds a lock for another entry at the index refuses before it attests.
 4. With a quorum of signatures the sponsor appends the entry and pushes it to the members and to the candidate. The candidate fetches the whole log, verifies it and finds itself in it. Then it attests the members of that log itself, against its own policy, and becomes a member only if a quorum of them passes. A log that anyone on the network made up is therefore not enough to capture a booting node.
 
 Vote locks expire after five minutes. That trades strict safety for liveness in one case: a sponsor and a candidate vanish after some members have voted.
@@ -125,6 +125,8 @@ kubectl --server=https://<member>:17948 --insecure-skip-tls-verify \
 
 Members speak JSON RPC over TLS 1.3 on port 17947 (`POST /rpc/<method>`). Each member has a self-signed certificate whose fingerprint is in its `admit` entry, and clients pin it. A candidate's first contact with a seed is unpinned. No secret crosses that connection, and the candidate attests the members of the log it is given over pinned connections before it trusts the log. The log is public by design.
 
+A sponsor attests the candidate and so does every voter it asks, one after another, and a firmware TPM takes seconds for each. The caller therefore waits 5 minutes for `join`, 2 minutes for `propose` and `commit`, 90 seconds for each attestation call and 30 seconds for the others. A candidate whose `join` gets no reply in time reports that, does not ask another seed in the same round (the first one may still be working) and tries again later. `no seed answered` means that no seed could be reached.
+
 Discovery is a UDP broadcast on port 17946 that members and candidates answer with their address, to the address and port the question came from. A candidate that finds a member joins. If it finds none, it waits `founder_wait` seconds and, if its endorsement key hash is the lowest among the candidates it heard, it founds the log. Two nodes booting together elect one founder, and a node that boots later finds that member and joins. Two logs with different first entries cannot be merged. This is visible, and a lone founder never starts k3s.
 
 A local control socket at `/run/fistpumpd/control.sock` serves the CLI.
@@ -158,6 +160,7 @@ fistpumpd submit FILE
 
 - Member addresses are fixed at admission. A node whose address changes must be evicted and admitted again.
 - Below four members the cluster tolerates crashes, not a malicious member. A two-member cluster stops when either member does.
+- A lock on an entry that can no longer be validated, f.e. because its candidate was switched off after some members voted, blocks that index until it expires.
 - Vote lock expiry (five minutes) can in theory let two entries reach quorum when a partition and a vanished candidate coincide.
 - Without endorsement key certificates a software TPM passes attestation (see Attestation).
 - Discovery is not authenticated: a party on the network can keep candidates from founding a log, or make an attested member lose its peers' attestation by blocking its traffic.

@@ -21,17 +21,23 @@ func (candidate *Candidate) Handle(method string, payload Obj) (Obj, error) {
 }
 
 func (candidate *Candidate) Join(seeds []string) (*Node, error) {
-	var refusal error
+	var refusal, failure error
 	for _, address := range seeds {
 		if _, err := candidate.cfg.Transport.Call(address, "join", Obj{"node": candidate.cfg.Record, "facts": candidate.cfg.Facts}); err != nil {
 			var refused *Refused
 			if errors.As(err, &refused) {
 				refusal = err
+				continue
+			}
+			failure = err
+			if timedOut(err) {
+				break
 			}
 			continue
 		}
 		reply, err := candidate.cfg.Transport.Call(address, "log", Obj{"from": 0})
 		if err != nil {
+			failure = err
 			continue
 		}
 		entries, _ := reply["entries"].([]any)
@@ -59,7 +65,15 @@ func (candidate *Candidate) Join(seeds []string) (*Node, error) {
 	if refusal != nil {
 		return nil, refusal
 	}
-	return nil, &TransportError{Message: "no seed answered"}
+	if timedOut(failure) {
+		return nil, failure
+	}
+	return nil, &TransportError{Message: fmt.Sprintf("no seed answered: %v", failure)}
+}
+
+func timedOut(err error) bool {
+	var transport *TransportError
+	return errors.As(err, &transport) && transport.TimedOut
 }
 
 func (candidate *Candidate) checkPolicy(pcrs map[string]string) error {
